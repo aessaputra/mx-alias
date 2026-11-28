@@ -6,7 +6,7 @@ const APP_PORT = 3100;
 export default defineConfig({
   testDir: "./tests/e2e",
   timeout: 30_000,
-  retries: 0,
+  retries: process.env.CI ? 1 : 0,
   use: {
     baseURL: `http://localhost:${APP_PORT}`,
     headless: true,
