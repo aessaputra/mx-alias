@@ -2,14 +2,7 @@ import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 
 import { loadConfig } from "@/lib/config";
-import {
-  discoverOidc,
-  exchangeCodeForTokens,
-  fetchUserEmail,
-  isEmailAllowed,
-  OidcError,
-} from "@/lib/oidc";
-import { safeEqual } from "@/lib/security";
+import { finishAuthorization, isEmailAllowed, OidcError } from "@/lib/oidc";
 import { createSessionToken } from "@/lib/session";
 
 const SESSION_COOKIE = "mx_alias_session";
@@ -25,23 +18,17 @@ export async function GET(request: Request): Promise<Response> {
   try {
     const oidc = loadConfig().oidc;
     if (!oidc) return NextResponse.redirect(new URL("/login", request.url));
-    const url = new URL(request.url);
-    const code = url.searchParams.get("code");
-    const state = url.searchParams.get("state");
     const store = await cookies();
-    const stateCookie = store.get("oidc_state")?.value;
+    const state = store.get("oidc_state")?.value;
     const verifier = store.get("oidc_verifier")?.value;
-    if (!code || !state || !stateCookie || !verifier || !safeEqual(state, stateCookie)) return fail(request);
-    const endpoints = await discoverOidc(oidc.issuerUrl);
+    if (!state || !verifier) return fail(request);
     const redirectUri = new URL("/api/auth/callback", request.url).toString();
-    const { accessToken } = await exchangeCodeForTokens(endpoints.tokenEndpoint, {
-      code,
+    const user = await finishAuthorization(oidc, {
+      callbackUrl: new URL(request.url),
       redirectUri,
+      expectedState: state,
       verifier,
-      clientId: oidc.clientId,
-      clientSecret: oidc.clientSecret,
     });
-    const user = await fetchUserEmail(endpoints.userinfoEndpoint, accessToken);
     if (!user.verified || !isEmailAllowed(user.email, oidc.allowedEmail)) return fail(request);
     const response = NextResponse.redirect(new URL("/", request.url));
     response.cookies.delete("oidc_state");

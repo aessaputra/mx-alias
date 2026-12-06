@@ -1,4 +1,20 @@
-import { createHash, randomBytes } from "node:crypto";
+import {
+  allowInsecureRequests,
+  authorizationCodeGrantRequest,
+  calculatePKCECodeChallenge,
+  ClientSecretPost,
+  discoveryRequest,
+  generateRandomCodeVerifier,
+  generateRandomState,
+  getValidatedIdTokenClaims,
+  processAuthorizationCodeResponse,
+  processDiscoveryResponse,
+  processUserInfoResponse,
+  userInfoRequest,
+  validateAuthResponse,
+  type AuthorizationServer,
+  type Client,
+} from "oauth4webapi";
 
 import type { OidcConfig } from "@/lib/config";
 
@@ -6,109 +22,86 @@ export class OidcError extends Error {
   override name = "OidcError";
 }
 
-export type OidcEndpoints = {
-  authorizationEndpoint: string;
-  tokenEndpoint: string;
-  userinfoEndpoint: string;
+// oauth4webapi rejects non-HTTPS endpoints unless this is set. Required for local http issuers in dev.
+const transport = {
+  [allowInsecureRequests]: process.env.NODE_ENV !== "production",
+  signal: () => AbortSignal.timeout(10_000),
 };
 
-const discoveryCache = new Map<string, Promise<OidcEndpoints>>();
+const discoveryCache = new Map<string, Promise<AuthorizationServer>>();
 // ponytail: unbounded single-issuer cache, add eviction if multi-issuer ever happens.
 
-export function discoverOidc(issuerUrl: string): Promise<OidcEndpoints> {
+export function discoverOidc(issuerUrl: string): Promise<AuthorizationServer> {
   const cached = discoveryCache.get(issuerUrl);
   if (cached) return cached;
   const pending = (async () => {
-    const res = await fetch(`${issuerUrl}/.well-known/openid-configuration`);
-    if (!res.ok) throw new OidcError(`OIDC discovery failed: ${res.status}`);
-    const doc: unknown = await res.json();
-    if (typeof doc !== "object" || doc === null) throw new OidcError("Invalid OIDC discovery document");
-    const record = doc as Record<string, unknown>;
-    const { authorization_endpoint, token_endpoint, userinfo_endpoint } = record;
-    if (
-      typeof authorization_endpoint !== "string" ||
-      typeof token_endpoint !== "string" ||
-      typeof userinfo_endpoint !== "string"
-    ) {
-      throw new OidcError("OIDC discovery document is missing endpoints");
+    try {
+      const issuer = new URL(issuerUrl);
+      const response = await discoveryRequest(issuer, transport);
+      return await processDiscoveryResponse(issuer, response);
+    } catch (error) {
+      throw new OidcError(`OIDC discovery failed: ${describe(error)}`, { cause: error });
     }
-    return {
-      authorizationEndpoint: authorization_endpoint,
-      tokenEndpoint: token_endpoint,
-      userinfoEndpoint: userinfo_endpoint,
-    };
   })();
   discoveryCache.set(issuerUrl, pending);
   pending.catch(() => discoveryCache.delete(issuerUrl));
   return pending;
 }
 
-const base64url = (bytes: Buffer): string =>
-  bytes.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-export function createPkcePair(): { verifier: string; challenge: string } {
-  const verifier = base64url(randomBytes(32));
-  const challenge = base64url(createHash("sha256").update(verifier).digest());
-  return { verifier, challenge };
-}
-
-export function buildAuthorizationUrl(
-  endpoints: Pick<OidcEndpoints, "authorizationEndpoint">,
+export async function startAuthorization(
   oidc: OidcConfig,
-  opts: { redirectUri: string; state: string; verifier: string },
-): string {
-  const challenge = base64url(createHash("sha256").update(opts.verifier).digest());
-  const url = new URL(endpoints.authorizationEndpoint);
+  redirectUri: string,
+): Promise<{ url: string; state: string; verifier: string }> {
+  const server = await discoverOidc(oidc.issuerUrl);
+  if (!server.authorization_endpoint || !server.token_endpoint || !server.userinfo_endpoint || !server.jwks_uri) {
+    throw new OidcError("OIDC discovery is missing a required endpoint");
+  }
+  const state = generateRandomState();
+  const verifier = generateRandomCodeVerifier();
+  const challenge = await calculatePKCECodeChallenge(verifier);
+  const url = new URL(server.authorization_endpoint);
   url.searchParams.set("response_type", "code");
   url.searchParams.set("client_id", oidc.clientId);
-  url.searchParams.set("redirect_uri", opts.redirectUri);
+  url.searchParams.set("redirect_uri", redirectUri);
   url.searchParams.set("scope", "openid profile email");
-  url.searchParams.set("state", opts.state);
+  url.searchParams.set("state", state);
   url.searchParams.set("code_challenge", challenge);
   url.searchParams.set("code_challenge_method", "S256");
-  return url.toString();
+  return { url: url.toString(), state, verifier };
 }
 
-export async function exchangeCodeForTokens(
-  tokenEndpoint: string,
-  opts: { code: string; redirectUri: string; verifier: string; clientId: string; clientSecret: string },
-): Promise<{ accessToken: string }> {
-  const body = new URLSearchParams({
-    grant_type: "authorization_code",
-    code: opts.code,
-    redirect_uri: opts.redirectUri,
-    code_verifier: opts.verifier,
-    client_id: opts.clientId,
-    client_secret: opts.clientSecret,
-  });
-  const res = await fetch(tokenEndpoint, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body,
-  });
-  if (!res.ok) throw new OidcError(`OIDC token exchange failed: ${res.status}`);
-  const data: unknown = await res.json();
-  const accessToken =
-    typeof data === "object" && data !== null && "access_token" in data
-      ? (data as Record<string, unknown>).access_token
-      : undefined;
-  if (typeof accessToken !== "string" || !accessToken) throw new OidcError("OIDC token response has no access token");
-  return { accessToken };
-}
-
-export async function fetchUserEmail(
-  userinfoEndpoint: string,
-  accessToken: string,
+export async function finishAuthorization(
+  oidc: OidcConfig,
+  opts: { callbackUrl: URL; redirectUri: string; expectedState: string; verifier: string },
 ): Promise<{ email: string; verified: boolean }> {
-  const res = await fetch(userinfoEndpoint, {
-    headers: { authorization: `Bearer ${accessToken}` },
-  });
-  if (!res.ok) throw new OidcError(`OIDC userinfo failed: ${res.status}`);
-  const data: unknown = await res.json();
-  if (typeof data !== "object" || data === null) throw new OidcError("Invalid OIDC userinfo response");
-  const record = data as Record<string, unknown>;
-  if (typeof record.email !== "string" || !record.email) throw new OidcError("OIDC userinfo has no email");
-  return { email: record.email, verified: record.email_verified !== false };
+  try {
+    const server = await discoverOidc(oidc.issuerUrl);
+    const client: Client = { client_id: oidc.clientId };
+    const params = validateAuthResponse(server, client, opts.callbackUrl, opts.expectedState);
+    const tokenResponse = await authorizationCodeGrantRequest(
+      server,
+      client,
+      ClientSecretPost(oidc.clientSecret),
+      params,
+      opts.redirectUri,
+      opts.verifier,
+      transport,
+    );
+    const tokens = await processAuthorizationCodeResponse(server, client, tokenResponse, {
+      requireIdToken: true,
+    });
+    const claims = getValidatedIdTokenClaims(tokens);
+    if (!claims?.sub) throw new OidcError("OIDC token response has no subject");
+    const userinfoResponse = await userInfoRequest(server, client, tokens.access_token, transport);
+    const user = await processUserInfoResponse(server, client, claims.sub, userinfoResponse);
+    if (typeof user.email !== "string" || !user.email) throw new OidcError("OIDC userinfo has no email");
+    return { email: user.email, verified: user.email_verified !== false };
+  } catch (error) {
+    if (error instanceof OidcError) throw error;
+    throw new OidcError("OIDC sign-in failed", { cause: error });
+  }
 }
 
 export function isEmailAllowed(actual: string, allowed: string): boolean {

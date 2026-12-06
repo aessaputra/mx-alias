@@ -1,62 +1,57 @@
 # MX Alias
 
-Self-hosted email alias manager for [MXroute](https://mxroute.com/). Create, generate, copy, and delete forwarding aliases in a web UI with password or optional OIDC login.
+Self-hosted web app for managing email forwarding aliases on [MXroute](https://mxroute.com/). Create aliases manually or generate them, choose a destination, and delete aliases from one dashboard. Sign in with a password or optional OIDC.
 
 ![MX Alias dashboard showing alias creation and forwarders](public/v-i1Pvg89J-700.webp)
 
-![Node.js](https://img.shields.io/badge/Node.js-24-3c873a?style=flat-square&logo=node.js&logoColor=white)
 ![Next.js](https://img.shields.io/badge/Next.js-16-000000?style=flat-square&logo=next.js&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61dafb?style=flat-square&logo=react&logoColor=black)
 
-No application database: MXroute stores the aliases. The app keeps a temporary read cache and refresh cooldown in memory.
+MXroute stores aliases; this app has no database. Read caching and refresh cooldown state are local to each app instance.
 
-## Prerequisites
+## Requirements
 
-- **Node.js 24** (`>=24 <25`, enforced in `package.json` engines)
-- **MXroute account** with API access (server, username, API key)
-- HTTPS through a reverse proxy (Caddy, Nginx, etc.) in production; session cookies use `Secure` there
+- Node.js 24 or newer
+- MXroute account with API access: server value, username, and API key
+- HTTPS through a reverse proxy in production; session cookies are marked `Secure` in production
 
-## Getting Started
-
-Create `.env` from the template. Generate a secret with `openssl rand -hex 32` and set it as `SESSION_SECRET`:
+## Configure
 
 ```bash
 cp .env.example .env
+openssl rand -hex 32
 ```
 
+Set the generated value as `SESSION_SECRET`, then configure the required variables:
+
 | Variable | Description |
 |---|---|
-| `MXROUTE_SERVER` | MXroute server value from your account, sent as the `X-Server` API header (not a URL) |
+| `MXROUTE_SERVER` | MXroute server value sent in the `X-Server` API header; not a URL |
 | `MXROUTE_USERNAME` | MXroute account username |
 | `MXROUTE_API_KEY` | MXroute API key |
-| `ADMIN_PASSWORD` | Password for the web UI login |
-| `SESSION_SECRET` | Random string ≥ 32 chars |
+| `ADMIN_PASSWORD` | Password for app login |
+| `SESSION_SECRET` | Random secret, at least 32 characters |
 
-All five are required at runtime. The MXroute API URL is `https://api.mxroute.com` by default; `MXROUTE_BASE_URL` overrides it for testing.
+The MXroute API base URL defaults to `https://api.mxroute.com`. `MXROUTE_BASE_URL` can override it for tests. `DISALLOWED_DOMAINS` optionally takes a comma-separated list of domains to hide and reject as forwarding destinations.
 
-Optional: set `DISALLOWED_DOMAINS` to a comma-separated list of domains that cannot be used as forwarders (e.g. `DISALLOWED_DOMAINS=example.com,internal.test`). Disallowed domains are hidden from the UI and rejected server-side. Leave empty to allow all domains.
+### Optional OIDC login
 
-### OIDC login (optional)
+Register an OIDC client with your provider and set its callback URL to `https://<your-domain>/api/auth/callback`. Configure PKCE and copy its client ID and secret.
 
-You can also sign in through an OIDC provider (e.g. [Pocket ID](https://github.com/pocket-id/pocket-id)). Create an OIDC client there:
-
-1. Name the client (e.g. `MX Alias`).
-2. Set the callback URL to `https://<your-domain>/api/auth/callback`.
-3. **Enable PKCE** on the client.
-4. Copy the **Client ID** and **Client Secret**.
-
-Then set all four variables in `.env` — they must be set together:
+Set all four variables together:
 
 | Variable | Description |
 |---|---|
-| `OIDC_ISSUER_URL` | OIDC issuer base URL (e.g. `https://id.example.com`) |
-| `OIDC_CLIENT_ID` | Client ID from the OIDC client |
-| `OIDC_CLIENT_SECRET` | Client Secret from the OIDC client |
-| `OIDC_ALLOWED_EMAIL` | Login email allowed to sign in |
+| `OIDC_ISSUER_URL` | OIDC issuer URL, such as `https://id.example.com` |
+| `OIDC_CLIENT_ID` | OIDC client ID |
+| `OIDC_CLIENT_SECRET` | OIDC client secret |
+| `OIDC_ALLOWED_EMAIL` | Only email address allowed to sign in through OIDC |
 
-Leave all four empty to disable; password login still works either way.
+Leave all four empty to disable OIDC. Password login remains available. OIDC uses authorization code flow with PKCE; the configured allowed email must be verified by the provider.
 
-## Local Development
+## Run locally
+
+Use Node.js 24 or newer:
 
 ```bash
 npm ci
@@ -65,64 +60,41 @@ npm run dev
 
 Open <http://localhost:3000>.
 
-## Docker
+## Run with Docker Compose
 
-Build and run with Compose after filling in `.env` as described above:
+Fill the required values in `.env`, then run:
 
 ```bash
 docker compose up -d
 ```
 
-> [!NOTE]
-> `docker-compose.yml` passes only the five required variables. To use `DISALLOWED_DOMAINS` or OIDC with Compose, add those variables to the service's `environment` block.
+Compose passes the five required variables only. To configure `DISALLOWED_DOMAINS` or OIDC in Compose, add them to the service's `environment` section in `docker-compose.yml`.
 
-Or build and run manually:
+The production image is multi-stage, runs as non-root user `nextjs` (UID 1001), and checks `/health` every 30 seconds.
 
-```bash
-docker build -t mx-alias .
-
-docker run -d \
-  -p 3000:3000 \
-  -e MXROUTE_SERVER=your-mxroute-server \
-  -e MXROUTE_USERNAME=your-username \
-  -e MXROUTE_API_KEY=your-api-key \
-  -e ADMIN_PASSWORD=your-password \
-  -e SESSION_SECRET=$(openssl rand -hex 32) \
-  --name mx-alias \
-  mx-alias
-```
-
-The image is multi-stage, runs as non-root (`nextjs:1001`), and includes a `/health` endpoint checked every 30s.
-
-## Testing
+## Checks
 
 ```bash
-npm run lint          # ESLint
-npm run typecheck     # TypeScript strict check
-npm test              # Unit tests (vitest)
-npm run test:e2e      # E2E tests (Playwright)
+npm run lint
+npm run typecheck
+npm test
+npm run test:e2e
+npm run build
 ```
 
-Full local gate in one shot:
-
-```bash
-npm run lint && npm run typecheck && npm test && npm run build
-```
-
-> [!NOTE]
-> The Playwright E2E suite starts its own mock MXroute API and app using the settings in `playwright.config.ts`; it does not need a real MXroute account.
+The Playwright E2E suite starts a mock MXroute API and app; it does not require a real MXroute account.
 
 ## Architecture
 
 ![MX Alias architecture: browser, Next.js app, optional OIDC login, and MXroute API](public/architecture.svg)
 
-- `app/` — Next.js App Router: pages, server actions, health endpoint
-- `components/` — Client components (alias form, forwarder list)
-- `lib/` — Business logic: MXroute API client, validation, session handling, security
-- `tests/` — Unit and E2E tests
+- `app/` — App Router pages, server actions, and API routes
+- `components/` — Alias form, forwarder list, and refresh control
+- `lib/` — MXroute API client, validation, OIDC, session, and security logic
+- `tests/` — Unit and end-to-end tests
 
-Password and optional OIDC login both issue HMAC-signed session tokens in `httpOnly` cookies. Mutating actions check the session, request origin, and input before calling MXroute.
+Password and OIDC login create HMAC-signed session tokens in `httpOnly` cookies. Mutating actions validate the session, request origin, and input before calling MXroute.
 
-MXroute reads use `unstable_cache`: domains expire after 5 minutes and forwarders after 60 seconds. Successful writes invalidate the affected domain's forwarder cache. Refresh invalidates the domain list and selected domain's forwarders, with a 15-second per-session cooldown. The cache and cooldown are local to each app instance; allow for that if deploying multiple instances.
+Domain data is cached for five minutes; forwarders are cached for 60 seconds. Successful writes invalidate the affected forwarder cache. Manual refresh invalidates the domain list and selected domain's forwarders, with a 15-second per-session cooldown. These caches and cooldowns are per instance, so multiple app instances do not share them.
 
-Production requires HTTPS for the `Secure` session cookie.
+Production deployments must use HTTPS for secure session cookies.
