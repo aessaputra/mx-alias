@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1 — deps: install production + dev dependencies
 # ---------------------------------------------------------------------------
-FROM node:24-alpine@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43 AS deps
+FROM node:26-alpine AS deps
 
 WORKDIR /app
 
@@ -11,7 +11,7 @@ RUN npm ci
 # ---------------------------------------------------------------------------
 # Stage 2 — builder: build the Next.js standalone output
 # ---------------------------------------------------------------------------
-FROM node:24-alpine@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43 AS builder
+FROM node:26-alpine AS builder
 
 WORKDIR /app
 
@@ -25,7 +25,7 @@ RUN npm run build && npm prune --omit=dev
 # ---------------------------------------------------------------------------
 # Stage 3 — runner: minimal production image
 # ---------------------------------------------------------------------------
-FROM node:24-alpine@sha256:d32cdf619f63fe0471182d08996dd516c6275bb5fd31ae06e55a570bd9e1ad43 AS runner
+FROM node:26-alpine AS runner
 
 WORKDIR /app
 

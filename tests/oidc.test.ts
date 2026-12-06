@@ -1,60 +1,107 @@
+import { createHash } from "node:crypto";
+
 import { describe, expect, it } from "vitest";
 
-import { createPkcePair } from "@/lib/oidc";
-import { buildAuthorizationUrl, exchangeCodeForTokens, fetchUserEmail } from "@/lib/oidc";
+import { discoverOidc, finishAuthorization, OidcError, startAuthorization } from "@/lib/oidc";
 
-it("exchanges code and reads email from userinfo", async () => {
-  const calls: string[] = [];
+const stubDiscovery = (doc: Record<string, unknown>): (() => void) => {
   const realFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    const url = String(input);
-    calls.push(url);
-    if (url.endsWith("/token")) {
-      return new Response(JSON.stringify({ access_token: "at-123", token_type: "Bearer" }), { status: 200 });
-    }
-    return new Response(JSON.stringify({ email: "admin@example.test", email_verified: true }), { status: 200 });
-  }) as typeof fetch;
-  try {
-    const { accessToken } = await exchangeCodeForTokens("https://id.example.test/token", {
-      code: "code-1",
-      redirectUri: "https://app.example.test/api/auth/callback",
-      verifier: "verifier-1",
-      clientId: "mx-alias",
-      clientSecret: "secret-value",
-    });
-    expect(accessToken).toBe("at-123");
-    const user = await fetchUserEmail("https://id.example.test/userinfo", accessToken);
-    expect(user).toEqual({ email: "admin@example.test", verified: true });
-    expect(calls).toEqual(["https://id.example.test/token", "https://id.example.test/userinfo"]);
-  } finally {
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify(doc), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    })) as typeof fetch;
+  return () => {
     globalThis.fetch = realFetch;
-  }
+  };
+};
+
+const oidcConfig = (issuerUrl: string) => ({
+  issuerUrl,
+  clientId: "mx-alias",
+  clientSecret: "secret-value",
+  allowedEmail: "admin@example.test",
 });
 
-it("builds the authorization URL with PKCE S256", () => {
-  const url = new URL(
-    buildAuthorizationUrl(
-      { authorizationEndpoint: "https://id.example.test/authorize" },
-      {
-        issuerUrl: "https://id.example.test",
-        clientId: "mx-alias",
-        clientSecret: "secret-value",
-        allowedEmail: "admin@example.test",
-      },
-      { redirectUri: "https://app.example.test/api/auth/callback", state: "s", verifier: "v" },
-    ),
-  );
-  expect(url.searchParams.get("response_type")).toBe("code");
-  expect(url.searchParams.get("client_id")).toBe("mx-alias");
-  expect(url.searchParams.get("code_challenge_method")).toBe("S256");
-  expect(url.searchParams.get("scope")).toBe("openid profile email");
+describe("startAuthorization", () => {
+  it("builds the authorization URL with discovery and PKCE S256", async () => {
+    const issuer = "https://id.start.example.test";
+    const restore = stubDiscovery({
+      issuer,
+      authorization_endpoint: `${issuer}/authorize`,
+      token_endpoint: `${issuer}/token`,
+      userinfo_endpoint: `${issuer}/userinfo`,
+      jwks_uri: `${issuer}/jwks`,
+    });
+    try {
+      const result = await startAuthorization(
+        oidcConfig(issuer),
+        "https://app.example.test/api/auth/callback",
+      );
+      const url = new URL(result.url);
+      expect(`${url.origin}${url.pathname}`).toBe(`${issuer}/authorize`);
+      expect(url.searchParams.get("response_type")).toBe("code");
+      expect(url.searchParams.get("client_id")).toBe("mx-alias");
+      expect(url.searchParams.get("redirect_uri")).toBe("https://app.example.test/api/auth/callback");
+      expect(url.searchParams.get("scope")).toBe("openid profile email");
+      expect(url.searchParams.get("state")).toBe(result.state);
+      expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+      const challenge = createHash("sha256").update(result.verifier).digest("base64url");
+      expect(url.searchParams.get("code_challenge")).toBe(challenge);
+      expect(result.verifier).toMatch(/^[A-Za-z0-9_-]{43,}$/);
+    } finally {
+      restore();
+    }
+  });
+
+  it("caches discovery per issuer", async () => {
+    const issuer = "https://id.cache.example.test";
+    let calls = 0;
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({
+          issuer,
+          authorization_endpoint: `${issuer}/authorize`,
+          token_endpoint: `${issuer}/token`,
+          userinfo_endpoint: `${issuer}/userinfo`,
+      jwks_uri: `${issuer}/jwks`,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+    try {
+      await discoverOidc(issuer);
+      await discoverOidc(issuer);
+      expect(calls).toBe(1);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
 });
 
-describe("createPkcePair", () => {
-  it("returns url-safe verifier and challenge", () => {
-    const { verifier, challenge } = createPkcePair();
-    expect(verifier).toMatch(/^[A-Za-z0-9_-]+$/);
-    expect(challenge).toMatch(/^[A-Za-z0-9_-]+$/);
-    expect(verifier.length).toBeGreaterThanOrEqual(43);
+describe("finishAuthorization", () => {
+  it("rejects a callback whose state does not match the cookie", async () => {
+    const issuer = "https://id.state.example.test";
+    const restore = stubDiscovery({
+      issuer,
+      authorization_endpoint: `${issuer}/authorize`,
+      token_endpoint: `${issuer}/token`,
+      userinfo_endpoint: `${issuer}/userinfo`,
+      jwks_uri: `${issuer}/jwks`,
+    });
+    try {
+      await expect(
+        finishAuthorization(oidcConfig(issuer), {
+          callbackUrl: new URL("https://app.example.test/api/auth/callback?code=c&state=wrong"),
+          redirectUri: "https://app.example.test/api/auth/callback",
+          expectedState: "expected",
+          verifier: "verifier",
+        }),
+      ).rejects.toBeInstanceOf(OidcError);
+    } finally {
+      restore();
+    }
   });
 });
