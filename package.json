@@ -21,13 +21,13 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1",
-    "@types/node": "26.6.11",
-    "@types/react": "19.3.3",
+    "@playwright/test": "^1.66.1",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
-    "eslint": "10.15.0",
-    "eslint-config-next": "16.4.6",
-    "tsx": "^4.23.15",
+    "eslint": "10.17.0",
+    "eslint-config-next": "16.5.3",
+    "tsx": "^4.23.16",
     "typescript": "6.0.2",
     "vitest": "5.1.2"
   }
